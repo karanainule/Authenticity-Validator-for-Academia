@@ -1,83 +1,96 @@
+"""Handle registration, login and session restoration."""
+
 from uuid import uuid4
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.database import get_db, User, AuditLog
-from app.auth import hash_password, verify_password, create_access_token, get_current_user
+from app.auth import account_role, create_access_token, get_current_user, hash_password, verify_password
+from app.database import AuditLog, User, get_db
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 class LoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(min_length=1, max_length=255)
+    password: str = Field(min_length=1)
+
 
 class RegisterRequest(BaseModel):
-    email: str
-    password: str
-    full_name: str
-    role: str = "verifier"
-    institution_id: str | None = None
+    # Reject attempts to supply a role during public registration.
+    model_config = ConfigDict(extra="forbid")
 
-class TokenResponse(BaseModel):
-    token: str
-    user: dict
+    full_name: str = Field(min_length=1, max_length=255)
+    email: EmailStr
+    password: str = Field(min_length=8)
+    confirm_password: str
 
 
-@router.post("/login", response_model=TokenResponse)
-def login(req: LoginRequest, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == req.email).first()
-    if not user or not verify_password(req.password, user.password_hash):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    if not user.is_active:
-        raise HTTPException(status_code=403, detail="Account is deactivated")
-
-    token = create_access_token({"sub": user.id, "email": user.email, "role": user.role})
-
-    db.add(AuditLog(user_id=user.id, action="LOGIN", details=f"User logged in: {user.email}"))
-    db.commit()
-
+def profile(user: User) -> dict:
     return {
-        "token": token,
-        "user": {"id": user.id, "email": user.email, "full_name": user.full_name, "role": user.role, "institution_id": user.institution_id}
+        "id": user.id, "email": user.email,
+        "full_name": user.full_name, "role": account_role(user),
     }
 
 
-@router.post("/register", response_model=TokenResponse, status_code=201)
-def register(req: RegisterRequest, db: Session = Depends(get_db)):
-    if db.query(User).filter(User.email == req.email).first():
-        raise HTTPException(status_code=409, detail="Email already registered")
-    if req.role not in ("verifier", "institution"):
-        raise HTTPException(status_code=400, detail="Invalid role")
+def session_response(user: User) -> dict:
+    return {"token": create_access_token({"sub": user.id}), "user": profile(user)}
 
-    user_id = str(uuid4())
-    user = User(
-        id=user_id, email=req.email, password_hash=hash_password(req.password),
-        full_name=req.full_name, role=req.role, institution_id=req.institution_id
-    )
+
+def create_account(db: Session, req: RegisterRequest, role: str) -> User:
+    """Validate account details and assign the server-selected role."""
+    if not req.full_name.strip():
+        raise HTTPException(422, "Enter your full name.")
+    if req.password != req.confirm_password:
+        raise HTTPException(400, "Passwords do not match.")
+    # Count UTF-8 bytes because multibyte passwords can exceed bcrypt's limit.
+    if len(req.password.encode("utf-8")) > 72:
+        raise HTTPException(422, "Password must fit within 72 UTF-8 bytes.")
+
+    # Compare against mixed-case addresses that may predate lowercase storage.
+    email = req.email.lower()
+    if db.query(User).filter(func.lower(User.email) == email).first():
+        raise HTTPException(409, "Email already registered.")
+    user = User(id=str(uuid4()), email=email, full_name=req.full_name.strip(),
+                password_hash=hash_password(req.password), role=role)
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # The unique constraint also protects simultaneous registrations.
+        db.rollback()
+        raise HTTPException(409, "Email already registered.") from None
+    return user
 
-    token = create_access_token({"sub": user_id, "email": req.email, "role": req.role})
-    return {
-        "token": token,
-        "user": {"id": user_id, "email": req.email, "full_name": req.full_name, "role": req.role, "institution_id": req.institution_id}
-    }
+
+@router.post("/register", status_code=201)
+def register(req: RegisterRequest, db: Session = Depends(get_db)):
+    return session_response(create_account(db, req, "USER"))
+
+
+@router.post("/login")
+def login(req: LoginRequest, db: Session = Depends(get_db)):
+    email = req.email.strip()
+    # Prefer an exact match for older accounts saved with mixed-case email.
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        user = db.query(User).filter(User.email == email.lower()).first()
+    if not user or not verify_password(req.password, user.password_hash):
+        raise HTTPException(401, "Incorrect email or password.")
+    if not user.is_active:
+        raise HTTPException(403, "Account is disabled.")
+
+    # Audit successful logins only after the role check in session_response.
+    response = session_response(user)
+    db.add(AuditLog(user_id=user.id, action="LOGIN", details="User signed in"))
+    db.commit()
+    return response
 
 
 @router.get("/me")
-def get_me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    inst_name = None
-    if user.institution and user.institution_id:
-        inst_name = user.institution.name
-    return {
-        "user": {
-            "id": user.id, "email": user.email, "full_name": user.full_name,
-            "role": user.role, "institution_id": user.institution_id,
-            "is_active": user.is_active, "created_at": str(user.created_at),
-            "institution_name": inst_name,
-        }
-    }
+def get_me(user: User = Depends(get_current_user)):
+    # Return the current role even if it has changed since login.
+    return {"user": profile(user)}

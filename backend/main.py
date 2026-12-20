@@ -1,40 +1,72 @@
-"""
-Authenticity Validator for Academia — Fake Degree Detection System
-FastAPI Backend Server
+"""Configure the DegreeGuard API and its startup and request handling."""
 
-Architecture:
-  User → React Frontend → FastAPI Backend → OCR + AI (Tesseract + OpenCV) → PostgreSQL → Result
-"""
+from contextlib import asynccontextmanager
 
-import os
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import settings
+from app.config import PRODUCTION, settings
 from app.database import init_db
-from app.seed import seed_database
 from app.routers import auth, institutions, certificates, verification, dashboard
 
-# Create FastAPI app
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Create missing tables before accepting requests on this worker."""
+    init_db()
+    yield
+
+
 app = FastAPI(
-    title="Authenticity Validator for Academia API",
-    description="Fake Degree Detection System — Document Authenticator",
+    lifespan=lifespan,
+    title="DegreeGuard",
+    description="Academic Certificate Verification System",
     version="1.0.0",
     docs_url="/api/docs",
     redoc_url="/api/redoc",
 )
 
-# CORS
+# Allow local Vite origins only during development.
+origins = [settings.FRONTEND_URL]
+if not PRODUCTION:
+    origins.extend(["http://localhost:5173", "http://127.0.0.1:5173"])
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.FRONTEND_URL, "http://localhost:5173", "http://localhost:3000", "*"],
-    allow_credentials=True,
+    allow_origins=origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Register routers — all under /api prefix
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError):
+    # Preserve the standard field-level error format outside authentication.
+    if not request.url.path.startswith("/api/auth/"):
+        return await request_validation_exception_handler(request, error)
+
+    # FastAPI validation errors can include the submitted password or entire body.
+    issue = error.errors()[0]
+    messages = {
+        "email": "Enter a valid email address.",
+        "full_name": "Enter a full name of up to 255 characters.",
+        "password": "Enter a password of at least 8 characters.",
+        "confirm_password": "Confirm your password.",
+    }
+    if issue["type"] == "extra_forbidden":
+        message = "Unexpected registration field."
+    elif request.url.path.endswith("/login"):
+        message = "Enter your email and password."
+    else:
+        message = messages.get(issue["loc"][-1], "Check your registration details.")
+    return JSONResponse(status_code=422, content={"detail": message})
+
+
+# Mount each router under the common API base used by the frontend.
 app.include_router(auth.router, prefix="/api")
 app.include_router(institutions.router, prefix="/api")
 app.include_router(certificates.router, prefix="/api")
@@ -44,27 +76,9 @@ app.include_router(dashboard.router, prefix="/api")
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "ok", "version": "1.0.0", "engine": "FastAPI + Tesseract + OpenCV"}
-
-
-@app.on_event("startup")
-def on_startup():
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    os.makedirs("data", exist_ok=True)
-    init_db()
-    seed_database()
-    print(f"""
-  Authenticity Validator for Academia -- Fake Degree Detection API
-  -----------------------------------------
-  Running on http://{settings.HOST}:{settings.PORT}
-  Swagger Docs: http://localhost:{settings.PORT}/api/docs
-  Demo Admin: admin@degreeguard.in / admin123
-  Demo Verifier: verifier@company.com / verify123
-  Demo Institution: registrar@jspmrscoe.edu.in / inst123
-  OCR Engine: Tesseract + OpenCV
-  Database: {settings.DATABASE_URL.split('://')[0]}
-    """)
+    # This is a liveness check. It does not query the database or run OCR.
+    return {"status": "ok", "version": "1.0.0", "engine": "FastAPI + Tesseract"}
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=True)
+    uvicorn.run("main:app", host=settings.HOST, port=settings.PORT, reload=not PRODUCTION)

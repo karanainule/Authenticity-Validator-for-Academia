@@ -1,0 +1,13 @@
+# Exclude everything by default, including .env files, Git metadata, venv,
+# .venv, __pycache__, databases, uploads, temporary files and build output.
+**
+# Include the administrator command but leave demo seeding and tests out of the image.
+!requirements.txt
+!main.py
+!app/__init__.py
+!app/auth.py
+!app/config.py
+!app/create_admin.py
+!app/database.py
+!app/routers/*.py
+!app/services/*.py

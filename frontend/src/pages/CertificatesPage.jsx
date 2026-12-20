@@ -1,196 +1,221 @@
-import { useState, useEffect } from 'react';
-import { GraduationCap, Search, Plus, Upload, QrCode, X } from 'lucide-react';
-import api from '../utils/api';
-import { useAuth } from '../context/AuthContext';
+import { useEffect, useState } from 'react';
+import { Plus, Search } from 'lucide-react';
 import toast from 'react-hot-toast';
+import CertificateForm from '../components/CertificateForm';
+import StatusBadge from '../components/StatusBadge';
+import api from '../utils/api';
+
+const pageSize = 20;
+const initialFilters = { search: '', status: '', page: 1 };
+
+function institutionLabel(cert) {
+  return cert.institution_code ? cert.institution_name + ' (' + cert.institution_code + ')' : cert.institution_name;
+}
 
 export default function CertificatesPage() {
-  const { user } = useAuth();
   const [certificates, setCertificates] = useState([]);
   const [total, setTotal] = useState(0);
+  const [filters, setFilters] = useState(initialFilters);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
-  const [page, setPage] = useState(1);
-  const [showAdd, setShowAdd] = useState(false);
-  const [qrModal, setQrModal] = useState(null);
-  const [addForm, setAddForm] = useState({
-    certificate_number: '', student_name: '', student_roll_number: '', father_name: '',
-    course_name: '', branch: '', degree_type: 'bachelor', year_of_passing: '', cgpa: '',
-    total_marks: '', obtained_marks: '', grade: '', date_of_issue: '', institution_id: ''
-  });
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [selected, setSelected] = useState(null);
+  const [showForm, setShowForm] = useState(false);
 
-  const fetchCerts = () => {
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadCertificates() {
+      try {
+        const { data } = await api.get('/certificates/', {
+          params: { ...filters, limit: pageSize }, signal: controller.signal,
+        });
+        setCertificates(data.certificates);
+        setTotal(data.total);
+      } catch {
+        if (!controller.signal.aborted) setError('Could not load certificates.');
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }
+    loadCertificates();
+    // Cancel the previous page request when the search or filters change.
+    return () => controller.abort();
+  }, [filters]);
+
+  // Reuse the filter-driven query after a write so the total and page stay in sync.
+  function refresh(changes = {}) {
     setLoading(true);
-    api.get('/certificates', { params: { search, page, limit: 20 } })
-      .then(res => { setCertificates(res.data.certificates); setTotal(res.data.total); })
-      .catch(console.error).finally(() => setLoading(false));
-  };
+    setError('');
+    setFilters({ ...filters, ...changes });
+  }
 
-  useEffect(() => { fetchCerts(); }, [search, page]);
+  function closePanel() {
+    setSelected(null);
+    setShowForm(false);
+  }
 
-  const handleAdd = async (e) => {
-    e.preventDefault();
+  async function openCertificate(id, edit = false) {
+    setBusy(true);
     try {
-      await api.post('/certificates', addForm);
-      toast.success('Certificate added');
-      setShowAdd(false);
-      fetchCerts();
+      // Recheck the current status before offering an edit from an older list row.
+      const { data } = await api.get('/certificates/' + id);
+      setSelected(data.certificate);
+      setShowForm(edit && data.certificate.status === 'ACTIVE');
     } catch (err) {
-      toast.error(err.response?.data?.error || 'Failed to add');
+      toast.error(err.response?.data?.detail || 'Could not open this certificate.');
+    } finally {
+      setBusy(false);
     }
-  };
+  }
 
-  const generateQR = async (id) => {
+  async function revoke(cert) {
+    const confirmed = window.confirm(
+      'Revoke ' + cert.certificate_number + ' for ' + cert.student_name + ' at ' + institutionLabel(cert) +
+      '? The record will remain in the registry. This action cannot be undone.'
+    );
+    if (!confirmed) return;
+    setBusy(true);
     try {
-      const res = await api.get(`/certificates/${id}/qr`);
-      setQrModal(res.data);
+      await api.patch('/certificates/' + cert.id + '/revoke');
+      toast.success('Certificate revoked');
+      // Revocation removes the row from an active-only view and can empty the last page.
+      const lastOnPage = filters.status === 'ACTIVE' && certificates.length === 1;
+      refresh({ page: lastOnPage ? Math.max(1, filters.page - 1) : filters.page });
     } catch (err) {
-      toast.error('Failed to generate QR code');
+      toast.error(err.response?.data?.detail || 'Could not revoke certificate.');
+      // Another administrator may already have revoked this record.
+      if (err.response?.status === 409) refresh();
+    } finally {
+      setBusy(false);
     }
-  };
+  }
 
-  const canManage = user?.role === 'admin' || user?.role === 'institution';
+  if (showForm) {
+    return (
+      <CertificateForm
+        certificate={selected}
+        onCancel={closePanel}
+        onSave={() => { closePanel(); refresh(selected ? { page: 1 } : initialFilters); }}
+      />
+    );
+  }
+
+  if (selected) {
+    const fields = [
+      ['Certificate number', selected.certificate_number], ['Student name', selected.student_name],
+      ['Institution', institutionLabel(selected)], ['Course or degree', selected.course_name],
+      ['Passing year', selected.year_of_passing], ['Roll number', selected.student_roll_number],
+      ['CGPA', selected.cgpa], ['Status', selected.status],
+    ];
+    return (
+      <section className="card p-6 max-w-4xl space-y-6">
+        <h1 className="text-xl text-white font-bold">Certificate details</h1>
+        <dl className="grid sm:grid-cols-2 gap-5">
+          {fields.map(([label, value]) => (
+            <div key={label} className="min-w-0">
+              <dt className="label-text">{label}</dt>
+              <dd className="break-words">{value ?? '—'}</dd>
+            </div>
+          ))}
+        </dl>
+        <div className="flex flex-wrap gap-3">
+          <button className="btn-secondary" onClick={closePanel}>Back to certificates</button>
+          {selected.status === 'ACTIVE' && <button className="btn-primary" onClick={() => setShowForm(true)}>Edit</button>}
+        </div>
+      </section>
+    );
+  }
+
+  let summary = total === 1 ? '1 certificate found' : total + ' certificates found';
+  if (loading) summary = 'Loading certificates…';
+  if (busy) summary = 'Processing…';
+  if (error) summary = 'Registry unavailable';
 
   return (
-    <div className="space-y-6 animate-fade-in">
-      <div className="flex items-center justify-between">
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-white">Certificates</h1>
-          <p className="text-sm text-slate-500 mt-1">{total} certificates in registry</p>
+          <h1 className="font-display text-2xl font-bold text-white">Manage Certificates</h1>
+          <p className="text-sm text-slate-400 mt-1" role="status">
+            {summary}
+          </p>
         </div>
-        {canManage && (
-          <button onClick={() => setShowAdd(!showAdd)} className="btn-primary flex items-center gap-2 text-sm">
-            <Plus size={16} /> Add Certificate
-          </button>
-        )}
+        <button disabled={busy} onClick={() => setShowForm(true)} className="btn-primary flex items-center gap-2 text-sm">
+          <Plus size={16} /> Add Certificate
+        </button>
       </div>
-
-      {/* Add Form */}
-      {showAdd && (
-        <div className="card p-6 animate-fade-in">
-          <h3 className="font-display font-semibold text-white mb-4">Add New Certificate</h3>
-          <form onSubmit={handleAdd} className="grid md:grid-cols-3 gap-4">
-            <div>
-              <label className="label-text">Certificate Number *</label>
-              <input value={addForm.certificate_number} onChange={e => setAddForm(p => ({ ...p, certificate_number: e.target.value }))} className="input-field text-sm font-mono" required />
-            </div>
-            <div>
-              <label className="label-text">Student Name *</label>
-              <input value={addForm.student_name} onChange={e => setAddForm(p => ({ ...p, student_name: e.target.value }))} className="input-field text-sm" required />
-            </div>
-            <div>
-              <label className="label-text">Roll Number</label>
-              <input value={addForm.student_roll_number} onChange={e => setAddForm(p => ({ ...p, student_roll_number: e.target.value }))} className="input-field text-sm font-mono" />
-            </div>
-            <div>
-              <label className="label-text">Course Name *</label>
-              <input value={addForm.course_name} onChange={e => setAddForm(p => ({ ...p, course_name: e.target.value }))} className="input-field text-sm" required />
-            </div>
-            <div>
-              <label className="label-text">Degree Type *</label>
-              <select value={addForm.degree_type} onChange={e => setAddForm(p => ({ ...p, degree_type: e.target.value }))} className="select-field text-sm">
-                <option value="certificate">Certificate</option>
-                <option value="diploma">Diploma</option>
-                <option value="bachelor">Bachelor's</option>
-                <option value="master">Master's</option>
-                <option value="doctorate">Doctorate</option>
-              </select>
-            </div>
-            <div>
-              <label className="label-text">Year of Passing *</label>
-              <input type="number" value={addForm.year_of_passing} onChange={e => setAddForm(p => ({ ...p, year_of_passing: e.target.value }))} className="input-field text-sm" required />
-            </div>
-            <div>
-              <label className="label-text">CGPA</label>
-              <input type="number" step="0.1" value={addForm.cgpa} onChange={e => setAddForm(p => ({ ...p, cgpa: e.target.value }))} className="input-field text-sm" />
-            </div>
-            <div>
-              <label className="label-text">Father's Name</label>
-              <input value={addForm.father_name} onChange={e => setAddForm(p => ({ ...p, father_name: e.target.value }))} className="input-field text-sm" />
-            </div>
-            <div>
-              <label className="label-text">Date of Issue</label>
-              <input type="date" value={addForm.date_of_issue} onChange={e => setAddForm(p => ({ ...p, date_of_issue: e.target.value }))} className="input-field text-sm" />
-            </div>
-            <div className="md:col-span-3 flex gap-3">
-              <button type="submit" className="btn-primary text-sm">Save Certificate</button>
-              <button type="button" onClick={() => setShowAdd(false)} className="btn-secondary text-sm">Cancel</button>
-            </div>
-          </form>
+      <div className="flex flex-col sm:flex-row gap-3">
+        <div className="relative flex-1 min-w-0">
+          <Search size={16} className="absolute left-3 top-3.5 text-slate-500" />
+          <input type="search" aria-label="Search certificates" className="input-field pl-10"
+            placeholder="Number, student or institution" value={filters.search}
+            onChange={e => refresh({ search: e.target.value, page: 1 })} />
         </div>
-      )}
-
-      {/* Search */}
-      <div className="relative">
-        <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-        <input value={search} onChange={e => { setSearch(e.target.value); setPage(1); }} className="input-field pl-9 text-sm" placeholder="Search by name, certificate number, roll number..." />
+        <select aria-label="Filter by status" className="input-field sm:w-44 sm:shrink-0" value={filters.status}
+          onChange={e => refresh({ status: e.target.value, page: 1 })}>
+          <option value="">All statuses</option>
+          <option value="ACTIVE">Active</option>
+          <option value="REVOKED">Revoked</option>
+        </select>
       </div>
-
-      {/* Table */}
       <div className="card overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-slate-800 text-left">
-                <th className="px-4 py-3 text-xs font-medium text-slate-500 uppercase tracking-wider">Cert. No.</th>
-                <th className="px-4 py-3 text-xs font-medium text-slate-500 uppercase tracking-wider">Student</th>
-                <th className="px-4 py-3 text-xs font-medium text-slate-500 uppercase tracking-wider">Roll No.</th>
-                <th className="px-4 py-3 text-xs font-medium text-slate-500 uppercase tracking-wider">Institution</th>
-                <th className="px-4 py-3 text-xs font-medium text-slate-500 uppercase tracking-wider">Course</th>
-                <th className="px-4 py-3 text-xs font-medium text-slate-500 uppercase tracking-wider">Year</th>
-                <th className="px-4 py-3 text-xs font-medium text-slate-500 uppercase tracking-wider">CGPA</th>
-                <th className="px-4 py-3 text-xs font-medium text-slate-500 uppercase tracking-wider">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/50">
-              {loading ? (
-                <tr><td colSpan={8} className="px-4 py-12 text-center"><span className="w-6 h-6 border-2 border-brand-500/30 border-t-brand-500 rounded-full animate-spin inline-block" /></td></tr>
-              ) : certificates.length === 0 ? (
-                <tr><td colSpan={8} className="px-4 py-12 text-center text-slate-600">No certificates found</td></tr>
-              ) : certificates.map(c => (
-                <tr key={c.id} className="hover:bg-slate-800/30 transition-colors">
-                  <td className="px-4 py-3 font-mono text-xs text-brand-400">{c.certificate_number}</td>
-                  <td className="px-4 py-3 text-slate-200 font-medium">{c.student_name}</td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-400">{c.student_roll_number || '—'}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400">{c.institution_name}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400">{c.course_name}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400">{c.year_of_passing}</td>
-                  <td className="px-4 py-3 text-xs text-slate-300 font-mono">{c.cgpa || '—'}</td>
-                  <td className="px-4 py-3">
-                    <button onClick={() => generateQR(c.id)} className="text-brand-400 hover:text-brand-300 transition-colors" title="Generate QR Code">
-                      <QrCode size={16} />
-                    </button>
-                  </td>
+        {error ? (
+          <p role="alert" className="p-6 text-center text-red-400">
+            {error} <button className="btn-ghost" onClick={() => refresh()}>Retry</button>
+          </p>
+        ) : loading ? (
+          <p className="p-8 text-center text-slate-400">Loading…</p>
+        ) : certificates.length === 0 ? (
+          <p className="p-8 text-center text-slate-400">
+            {filters.search || filters.status ? 'No certificates match these filters.' : 'No certificates yet. Add a certificate to get started.'}
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="records" aria-label="Certificate registry">
+              <thead className="text-xs uppercase text-slate-400 border-b border-slate-800">
+                <tr>
+                  {['Certificate number', 'Student', 'Institution', 'Course', 'Year', 'Status', 'Actions'].map(label =>
+                    <th key={label} scope="col">{label}</th>
+                  )}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        {total > 20 && (
-          <div className="flex items-center justify-between px-4 py-3 border-t border-slate-800">
-            <span className="text-xs text-slate-500">Page {page} of {Math.ceil(total / 20)}</span>
+              </thead>
+              <tbody className="divide-y divide-slate-800">
+                {certificates.map(cert => (
+                  <tr key={cert.id} className="hover:bg-slate-800/30">
+                    <td data-label="Certificate number" className="font-mono text-brand-300">{cert.certificate_number}</td>
+                    <td data-label="Student">{cert.student_name}</td>
+                    <td data-label="Institution" className="text-slate-300">{institutionLabel(cert)}</td>
+                    <td data-label="Course">{cert.course_name}</td>
+                    <td data-label="Year">{cert.year_of_passing}</td>
+                    <td data-label="Status">
+                      {['ACTIVE', 'REVOKED'].includes(cert.status)
+                        ? <StatusBadge status={cert.status.toLowerCase()} /> : cert.status}
+                    </td>
+                    <td data-label="Actions">
+                      <div className="flex flex-wrap gap-3 font-medium">
+                        <button disabled={busy} className="text-brand-300 hover:underline" onClick={() => openCertificate(cert.id)}>View</button>
+                        {cert.status === 'ACTIVE' && <>
+                          <button disabled={busy} className="hover:underline" onClick={() => openCertificate(cert.id, true)}>Edit</button>
+                          <button disabled={busy} className="text-red-400 hover:underline" onClick={() => revoke(cert)}>Revoke</button>
+                        </>}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {!loading && !error && total > pageSize && (
+          <div className="flex flex-wrap items-center justify-between gap-2 p-4 border-t border-slate-800 text-sm">
+            Page {filters.page} of {Math.ceil(total / pageSize)}
             <div className="flex gap-2">
-              <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page <= 1} className="btn-ghost text-xs disabled:opacity-30">Previous</button>
-              <button onClick={() => setPage(p => p + 1)} disabled={page >= Math.ceil(total / 20)} className="btn-ghost text-xs disabled:opacity-30">Next</button>
+              <button disabled={filters.page === 1} className="btn-ghost disabled:opacity-40" onClick={() => refresh({ page: filters.page - 1 })}>Previous</button>
+              <button disabled={filters.page * pageSize >= total} className="btn-ghost disabled:opacity-40" onClick={() => refresh({ page: filters.page + 1 })}>Next</button>
             </div>
           </div>
         )}
       </div>
-
-      {/* QR Modal */}
-      {qrModal && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4" onClick={() => setQrModal(null)}>
-          <div className="card p-6 max-w-sm w-full text-center" onClick={e => e.stopPropagation()}>
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="font-display font-semibold text-white">Certificate QR Code</h3>
-              <button onClick={() => setQrModal(null)} className="text-slate-500 hover:text-white"><X size={18} /></button>
-            </div>
-            <img src={qrModal.qr_code} alt="QR Code" className="mx-auto rounded-lg" />
-            <p className="text-xs text-slate-500 mt-4">Scan this QR code to verify the certificate</p>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

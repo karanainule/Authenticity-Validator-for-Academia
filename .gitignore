@@ -1,2 +1,7 @@
 # Claude AI memory
 .claude/
+
+# Machine-specific settings and local credentials
+.env
+.env.*
+!.env.example

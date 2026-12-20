@@ -1,126 +1,65 @@
 import { useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import {
-  Shield, LayoutDashboard, Search, Building2, GraduationCap,
-  FileCheck, AlertTriangle, Users, LogOut, Menu, X, ChevronRight, Bell
-} from 'lucide-react';
+import { NavLink } from 'react-router-dom';
+import { Shield, LayoutDashboard, Search, GraduationCap, FileCheck, LogOut, Menu, X } from 'lucide-react';
+import { useAuth } from '../context/useAuth';
 
+// Navigation reflects the role in the profile. FastAPI enforces access on each request.
 const NAV_ITEMS = {
-  admin: [
+  ADMIN: [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { path: '/verify', label: 'Verify Certificate', icon: Search },
+    { path: '/certificates', label: 'Manage Certificates', icon: GraduationCap },
     { path: '/verifications', label: 'Verification History', icon: FileCheck },
-    { path: '/institutions', label: 'Institutions', icon: Building2 },
-    { path: '/certificates', label: 'Certificates', icon: GraduationCap },
-    { path: '/alerts', label: 'Alerts', icon: AlertTriangle },
   ],
-  verifier: [
+  USER: [
     { path: '/verify', label: 'Verify Certificate', icon: Search },
-    { path: '/verifications', label: 'My Verifications', icon: FileCheck },
-    { path: '/institutions', label: 'Institutions', icon: Building2 },
-  ],
-  institution: [
-    { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { path: '/certificates', label: 'My Certificates', icon: GraduationCap },
-    { path: '/verify', label: 'Verify Certificate', icon: Search },
+    { path: '/verifications', label: 'My History', icon: FileCheck },
   ],
 };
 
 export default function Layout({ children }) {
   const { user, logout } = useAuth();
-  const location = useLocation();
-  const navigate = useNavigate();
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-
-  const navItems = NAV_ITEMS[user?.role] || NAV_ITEMS.verifier;
-
-  const handleLogout = () => {
-    logout();
-    navigate('/login');
-  };
+  // Only the mobile menu needs a toggle. Desktop users always see the sidebar.
+  const [menuOpen, setMenuOpen] = useState(false);
 
   return (
-    <div className="min-h-screen flex">
-      {/* Mobile overlay */}
-      {sidebarOpen && (
-        <div className="fixed inset-0 bg-black/60 z-40 lg:hidden" onClick={() => setSidebarOpen(false)} />
-      )}
-
-      {/* Sidebar */}
-      <aside className={`fixed lg:sticky top-0 left-0 z-50 h-screen w-64 bg-slate-900 border-r border-slate-800 flex flex-col transition-transform duration-300 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}`}>
-        {/* Logo */}
-        <div className="p-5 border-b border-slate-800">
-          <Link to="/" className="flex items-center gap-3">
-            <div className="w-9 h-9 bg-brand-600 rounded-lg flex items-center justify-center">
-              <Shield size={20} className="text-white" />
-            </div>
-            <div>
-              <span className="font-display font-bold text-white text-sm tracking-wide">Authenticity Validator for Academia</span>
-              <span className="block text-[10px] text-slate-500 tracking-widest uppercase">Document Authenticator</span>
-            </div>
-          </Link>
+    <div className="min-h-screen lg:flex">
+      <aside className="sticky top-0 z-30 bg-slate-900 border-b lg:border-r border-slate-800 lg:h-screen lg:w-64 lg:shrink-0 lg:flex lg:flex-col"
+        onKeyDown={event => { if (event.key === 'Escape') setMenuOpen(false); }}>
+        <div className="flex items-center gap-3 px-4 py-3 lg:p-5 lg:border-b lg:border-slate-800">
+          <Shield className="shrink-0 text-brand-400" size={28} />
+          <div>
+            <span className="font-display font-bold text-white text-lg">DegreeGuard</span>
+            <p className="text-xs text-slate-400">Academic Certificate Verification System</p>
+          </div>
+          <button className="btn-ghost ml-auto lg:hidden" aria-label="Navigation menu"
+            aria-expanded={menuOpen} aria-controls="account-menu" onClick={() => setMenuOpen(!menuOpen)}>
+            {menuOpen ? <X size={22} /> : <Menu size={22} />}
+          </button>
         </div>
-
-        {/* Nav */}
-        <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = location.pathname === item.path;
-            return (
-              <Link
-                key={item.path}
-                to={item.path}
-                onClick={() => setSidebarOpen(false)}
-                className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-150 group ${
-                  active
-                    ? 'bg-brand-600/15 text-brand-400 border border-brand-500/20'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-                }`}
-              >
-                <Icon size={18} className={active ? 'text-brand-400' : 'text-slate-500 group-hover:text-slate-400'} />
+        <div id="account-menu" className={`${menuOpen ? 'flex' : 'hidden'} lg:flex flex-col flex-1 max-h-[70dvh] lg:max-h-none overflow-y-auto`}>
+          <nav aria-label="Main" className="flex-1 p-3 space-y-1">
+            {NAV_ITEMS[user.role].map(item => (
+              <NavLink key={item.path} to={item.path} onClick={() => setMenuOpen(false)}
+                className="flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium text-slate-300 hover:bg-slate-800 aria-[current=page]:bg-brand-600/20 aria-[current=page]:text-brand-300">
+                <item.icon size={18} />
                 {item.label}
-                {active && <ChevronRight size={14} className="ml-auto text-brand-500/50" />}
-              </Link>
-            );
-          })}
-        </nav>
-
-        {/* User */}
-        <div className="p-3 border-t border-slate-800">
-          <div className="flex items-center gap-3 px-3 py-2">
-            <div className="w-8 h-8 bg-brand-600/20 border border-brand-500/20 rounded-full flex items-center justify-center text-brand-400 text-xs font-bold">
-              {user?.full_name?.charAt(0) || 'U'}
-            </div>
+              </NavLink>
+            ))}
+          </nav>
+          <div className="flex items-center gap-2 p-4 border-t border-slate-800">
             <div className="flex-1 min-w-0">
-              <p className="text-xs font-medium text-slate-300 truncate">{user?.full_name}</p>
-              <p className="text-[10px] text-slate-500 uppercase tracking-wider">{user?.role}</p>
+              <p className="truncate text-sm font-medium">{user.full_name}</p>
+              <p className="text-xs text-slate-400">{user.role}</p>
             </div>
-            <button onClick={handleLogout} className="text-slate-500 hover:text-red-400 transition-colors" title="Logout">
-              <LogOut size={16} />
+            <button onClick={logout} className="btn-ghost flex items-center gap-2 text-sm">
+              <LogOut size={16} /> Logout
             </button>
           </div>
         </div>
       </aside>
-
-      {/* Main */}
-      <div className="flex-1 flex flex-col min-h-screen">
-        {/* Top bar */}
-        <header className="sticky top-0 z-30 bg-slate-950/80 backdrop-blur-md border-b border-slate-800/50 px-4 lg:px-6 h-14 flex items-center gap-4">
-          <button onClick={() => setSidebarOpen(true)} className="lg:hidden text-slate-400 hover:text-white">
-            <Menu size={20} />
-          </button>
-          <div className="flex-1" />
-          <div className="flex items-center gap-2 text-xs text-slate-500">
-            <div className="w-1.5 h-1.5 bg-emerald-500 rounded-full animate-pulse" />
-            System Online
-          </div>
-        </header>
-
-        <main className="flex-1 p-4 lg:p-6">
-          {children}
-        </main>
-      </div>
+      <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-screen-2xl">
+        {children}
+      </main>
     </div>
   );
 }

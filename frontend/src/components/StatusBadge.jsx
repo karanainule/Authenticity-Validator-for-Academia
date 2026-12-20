@@ -1,22 +1,25 @@
-import { CheckCircle, XCircle, AlertTriangle, Clock, HelpCircle } from 'lucide-react';
+import { CheckCircle, XCircle, AlertTriangle, HelpCircle } from 'lucide-react';
 
-const STATUS_CONFIG = {
-  verified: { class: 'badge-verified', icon: CheckCircle, label: 'Verified' },
-  forged: { class: 'badge-forged', icon: XCircle, label: 'Forged' },
-  suspicious: { class: 'badge-suspicious', icon: AlertTriangle, label: 'Suspicious' },
-  pending: { class: 'badge-pending', icon: Clock, label: 'Pending' },
-  processing: { class: 'badge-pending', icon: Clock, label: 'Processing' },
-  inconclusive: { class: 'badge-pending', icon: HelpCircle, label: 'Inconclusive' },
+// Certificate rows pass active or revoked. Verification history uses the API result codes.
+const statuses = {
+  active: { style: 'badge-verified', icon: CheckCircle, label: 'Active' },
+  revoked: { style: 'badge-revoked', icon: XCircle, label: 'Revoked' },
+  VERIFIED: { style: 'badge-verified', icon: CheckCircle, label: 'Verified' },
+  DETAILS_MISMATCH: { style: 'badge-mismatch', icon: AlertTriangle, label: 'Details mismatch' },
+  RECORD_NOT_FOUND: { style: 'badge-missing', icon: HelpCircle, label: 'Record not found' },
+  REVOKED: { style: 'badge-revoked', icon: XCircle, label: 'Revoked' },
 };
 
-export default function StatusBadge({ status, size = 'sm' }) {
-  const config = STATUS_CONFIG[status] || STATUS_CONFIG.pending;
+export default function StatusBadge({ status, size = 'sm', legacy = false }) {
+  const config = statuses[status];
+  // Preserve older labels even if their spelling resembles a current result.
+  if (legacy || !config) {
+    return <span className="badge-missing">Legacy · {status || 'Unknown'}</span>;
+  }
   const Icon = config.icon;
-  const iconSize = size === 'lg' ? 16 : 12;
-
   return (
-    <span className={`${config.class} ${size === 'lg' ? 'px-3 py-1 text-sm' : ''}`}>
-      <Icon size={iconSize} className="mr-1" />
+    <span className={config.style + (size === 'lg' ? ' px-3 py-1 text-sm' : '')}>
+      <Icon size={size === 'lg' ? 16 : 12} className="mr-1" />
       {config.label}
     </span>
   );

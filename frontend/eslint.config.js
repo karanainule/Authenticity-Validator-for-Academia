@@ -23,6 +23,7 @@ export default defineConfig([
       },
     },
     rules: {
+      // JSX references such as imported components can be missed by the base rule.
       'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]' }],
     },
   },

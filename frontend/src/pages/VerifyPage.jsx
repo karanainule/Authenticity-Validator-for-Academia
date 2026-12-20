@@ -1,196 +1,181 @@
-import { useState } from 'react';
-import { Search, Upload, FileText, CheckCircle, XCircle, AlertTriangle, Loader2, ArrowRight, RotateCcw } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Search, Upload } from 'lucide-react';
 import api from '../utils/api';
 import StatusBadge from '../components/StatusBadge';
-import ConfidenceMeter from '../components/ConfidenceMeter';
-import toast from 'react-hot-toast';
+
+const emptyForm = { certificate_number: '', student_name: '', institution_id: '' };
+
+function errorMessage(err) {
+  const detail = err.response?.data?.detail;
+  if (typeof detail === 'string') return detail;
+  if (err.response?.status === 422) return 'Check the required fields and try again.';
+  return 'Could not reach DegreeGuard. Please try again.';
+}
 
 export default function VerifyPage() {
-  const [mode, setMode] = useState('quick'); // quick | upload
-  const [form, setForm] = useState({ certificate_number: '', student_name: '', institution_name: '', requester_name: '', requester_email: '', purpose: 'employment' });
+  const [method, setMethod] = useState('MANUAL');
+  const [form, setForm] = useState(emptyForm);
+  const [institutions, setInstitutions] = useState([]);
+  const [loading, setLoading] = useState(true);
   const [file, setFile] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [suggestions, setSuggestions] = useState(null);
+  // Track issuer loading separately from the upload and verification requests.
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
   const [result, setResult] = useState(null);
 
-  const update = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
+  useEffect(() => {
+    const controller = new AbortController();
+    api.get('/verify/institutions', { signal: controller.signal })
+      .then(({ data }) => setInstitutions(data.institutions))
+      .catch(() => {
+        if (!controller.signal.aborted) setError('Could not load institutions. Refresh to retry.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, []);
 
-  const handleQuickVerify = async (e) => {
-    e.preventDefault();
-    setLoading(true);
+  const selected = institutions.find(item => item.id === form.institution_id);
+
+  // Clear the previous document and result when starting over or switching methods.
+  function reset(nextMethod) {
+    if (busy || loading) return;
+    setMethod(nextMethod);
+    setForm(emptyForm);
+    setFile(null);
+    setSuggestions(null);
     setResult(null);
-    try {
-      const res = await api.post('/verify/quick', form);
-      setResult(res.data);
-      if (res.data.status === 'verified') toast.success('Certificate verified!');
-      else if (res.data.status === 'forged') toast.error('Forgery detected!');
-      else toast('Verification inconclusive', { icon: '⚠️' });
-    } catch (err) {
-      toast.error(err.response?.data?.error || 'Verification failed');
-    } finally {
-      setLoading(false);
-    }
-  };
+    if (institutions.length) setError('');
+  }
 
-  const handleUploadVerify = async (e) => {
-    e.preventDefault();
-    if (!file) return toast.error('Please select a file');
-    setLoading(true);
-    setResult(null);
-    try {
-      const formData = new FormData();
-      formData.append('document', file);
-      Object.entries(form).forEach(([k, v]) => { if (v) formData.append(k, v); });
-      const res = await api.post('/verify/upload', formData, { headers: { 'Content-Type': 'multipart/form-data' } });
-      setResult(res.data);
-      toast.success('Document analyzed');
-    } catch (err) {
-      toast.error(err.response?.data?.error || 'Upload failed');
-    } finally {
-      setLoading(false);
-    }
-  };
+  function update(event) {
+    setForm({ ...form, [event.target.name]: event.target.value });
+  }
 
-  const reset = () => { setResult(null); setForm({ certificate_number: '', student_name: '', institution_name: '', requester_name: '', requester_email: '', purpose: 'employment' }); setFile(null); };
+  async function extract(event) {
+    event.preventDefault();
+    if (busy) return;
+    // Reject obvious mistakes early. The backend also checks the actual image bytes.
+    if (!file || !/\.(png|jpe?g)$/i.test(file.name) || !['image/png', 'image/jpeg'].includes(file.type)) {
+      setError('Choose a JPG, JPEG or PNG image.');
+      return;
+    }
+    if (!file.size || file.size > 10 * 1024 * 1024) {
+      setError('Choose a non-empty image up to 10 MB.');
+      return;
+    }
+    // FastAPI expects the image in the multipart field named document.
+    const body = new FormData();
+    body.append('document', file);
+    setBusy(true);
+    setError('');
+    try {
+      const { data } = await api.post('/verify/upload', body);
+      // Keep the OCR suggestions separate so users can edit the form before saving.
+      setSuggestions(data);
+      setForm({
+        certificate_number: data.certificate_number,
+        student_name: data.student_name,
+        institution_id: data.institution_id,
+      });
+      setFile(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function verify(event) {
+    event.preventDefault();
+    if (busy) return;
+    if (!form.certificate_number.trim() || !form.student_name.trim() || !form.institution_id) {
+      setError('Enter the certificate number, student full name and institution.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      // Only confirmation creates a history entry, regardless of the input method.
+      const { data } = await api.post('/verify/quick', { ...form, method });
+      setResult(data);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
-    <div className="max-w-4xl mx-auto space-y-6 animate-fade-in">
+    <section className="max-w-3xl space-y-6">
       <div>
-        <h1 className="font-display text-2xl font-bold text-white">Verify Certificate</h1>
-        <p className="text-sm text-slate-500 mt-1">Check the authenticity of any academic certificate</p>
+        <h1 className="text-2xl font-bold text-white">Verify Certificate</h1>
+        <p className="mt-1 text-sm text-slate-400">Compare certificate details with the DegreeGuard registry.</p>
       </div>
-
-      {/* Mode Toggle */}
-      <div className="flex gap-2">
-        <button onClick={() => { setMode('quick'); setResult(null); }} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all ${mode === 'quick' ? 'bg-brand-600/15 text-brand-400 border border-brand-500/20' : 'text-slate-400 hover:bg-slate-800'}`}>
-          <Search size={16} /> Quick Verify
+      <div className="grid sm:grid-cols-2 gap-3">
+        <button disabled={busy || loading} aria-pressed={method === 'MANUAL'} onClick={() => reset('MANUAL')}
+          className={method === 'MANUAL' ? 'btn-primary' : 'btn-secondary'}>
+          <Search size={16} className="inline mr-2" />Manual Verification
         </button>
-        <button onClick={() => { setMode('upload'); setResult(null); }} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all ${mode === 'upload' ? 'bg-brand-600/15 text-brand-400 border border-brand-500/20' : 'text-slate-400 hover:bg-slate-800'}`}>
-          <Upload size={16} /> Upload Document
+        <button disabled={busy || loading} aria-pressed={method === 'OCR'} onClick={() => reset('OCR')}
+          className={method === 'OCR' ? 'btn-primary' : 'btn-secondary'}>
+          <Upload size={16} className="inline mr-2" />Upload Certificate
         </button>
       </div>
-
-      {/* Form */}
-      <div className="card p-6">
-        <form onSubmit={mode === 'quick' ? handleQuickVerify : handleUploadVerify} className="space-y-5">
-          {mode === 'upload' && (
-            <div>
-              <label className="label-text">Upload Certificate (PDF, PNG, JPG)</label>
-              <label className="flex flex-col items-center justify-center h-32 border-2 border-dashed border-slate-700 rounded-xl hover:border-brand-500/50 transition-colors cursor-pointer bg-slate-900/50">
-                <input type="file" className="hidden" accept=".pdf,.png,.jpg,.jpeg,.tiff,.bmp" onChange={e => setFile(e.target.files[0])} />
-                {file ? (
-                  <div className="flex items-center gap-2 text-brand-400">
-                    <FileText size={20} />
-                    <span className="text-sm font-medium">{file.name}</span>
-                  </div>
-                ) : (
-                  <>
-                    <Upload size={24} className="text-slate-600 mb-2" />
-                    <span className="text-sm text-slate-500">Click to upload or drag & drop</span>
-                  </>
-                )}
-              </label>
-            </div>
-          )}
-
-          <div className="grid md:grid-cols-2 gap-4">
-            <div>
-              <label className="label-text">Certificate Number *</label>
-              <input value={form.certificate_number} onChange={e => update('certificate_number', e.target.value)} className="input-field font-mono" placeholder="e.g. RU/2023/B.SC/001" required />
-            </div>
-            <div>
-              <label className="label-text">Student Name</label>
-              <input value={form.student_name} onChange={e => update('student_name', e.target.value)} className="input-field" placeholder="Full name as on certificate" />
-            </div>
-            <div>
-              <label className="label-text">Institution Name</label>
-              <input value={form.institution_name} onChange={e => update('institution_name', e.target.value)} className="input-field" placeholder="e.g. Ranchi University" />
-            </div>
-            <div>
-              <label className="label-text">Purpose</label>
-              <select value={form.purpose} onChange={e => update('purpose', e.target.value)} className="select-field">
-                <option value="employment">Employment Verification</option>
-                <option value="admission">Admission Verification</option>
-                <option value="scholarship">Scholarship</option>
-                <option value="government">Government Scheme</option>
-                <option value="other">Other</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid md:grid-cols-2 gap-4">
-            <div>
-              <label className="label-text">Your Name</label>
-              <input value={form.requester_name} onChange={e => update('requester_name', e.target.value)} className="input-field" placeholder="Your name" />
-            </div>
-            <div>
-              <label className="label-text">Your Email</label>
-              <input type="email" value={form.requester_email} onChange={e => update('requester_email', e.target.value)} className="input-field" placeholder="your@email.com" />
-            </div>
-          </div>
-
-          <div className="flex gap-3">
-            <button type="submit" disabled={loading} className="btn-primary flex items-center gap-2">
-              {loading ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />}
-              {loading ? 'Verifying...' : 'Verify Certificate'}
-            </button>
-            {result && (
-              <button type="button" onClick={reset} className="btn-secondary flex items-center gap-2">
-                <RotateCcw size={16} /> New Verification
-              </button>
-            )}
-          </div>
-        </form>
-      </div>
-
-      {/* Result */}
-      {result && (
-        <div className={`card p-6 animate-fade-in border-l-4 ${
-          result.status === 'verified' ? 'border-l-emerald-500' :
-          result.status === 'forged' ? 'border-l-red-500' :
-          result.status === 'suspicious' ? 'border-l-amber-500' : 'border-l-slate-600'
-        }`}>
-          <div className="flex items-start justify-between mb-5">
-            <div>
-              <h3 className="font-display font-bold text-lg text-white mb-1">Verification Result</h3>
-              <p className="text-xs text-slate-500 font-mono">ID: {result.verification_id}</p>
-            </div>
-            <StatusBadge status={result.status} size="lg" />
-          </div>
-
-          <div className="mb-5">
-            <label className="label-text">Confidence Score</label>
-            <ConfidenceMeter score={result.confidence_score} size="lg" />
-          </div>
-
-          {result.anomalies && result.anomalies.length > 0 && (
-            <div className="mb-5">
-              <label className="label-text flex items-center gap-1.5"><AlertTriangle size={14} className="text-amber-400" /> Anomalies Detected</label>
-              <div className="space-y-2 mt-2">
-                {result.anomalies.map((a, i) => (
-                  <div key={i} className="flex items-start gap-2 text-sm bg-red-500/5 border border-red-500/10 rounded-lg px-3 py-2">
-                    <XCircle size={14} className="text-red-400 mt-0.5 shrink-0" />
-                    <span className="text-red-300">{a}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {result.matched_certificate && (
-            <div>
-              <label className="label-text flex items-center gap-1.5"><CheckCircle size={14} className="text-emerald-400" /> Matched Record</label>
-              <div className="bg-emerald-500/5 border border-emerald-500/10 rounded-lg p-4 mt-2 grid md:grid-cols-2 gap-3 text-sm">
-                {Object.entries(result.matched_certificate).map(([k, v]) => (
-                  <div key={k}>
-                    <span className="text-slate-500 text-xs capitalize">{k.replace(/_/g, ' ')}</span>
-                    <p className="text-slate-200 font-medium">{v || '—'}</p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+      {error && <p role="alert" className="text-red-400">{error}</p>}
+      {loading ? <p role="status">Loading institutions…</p> : result ? (
+        <div role="status" className="card p-4 sm:p-6 space-y-4">
+          <h2 className="text-lg text-white font-semibold">Verification Result</h2>
+          <StatusBadge status={result.status} size="lg" />
+          <p>{result.message}</p>
+          <p className="text-xs break-all text-slate-400">Verification ID {result.verification_id}</p>
+          <button className="btn-primary" onClick={() => reset(method)}>Verify Another Certificate</button>
         </div>
+      ) : !institutions.length ? (
+        !error && <p className="card p-4 sm:p-6">No approved institutions are available. Contact an administrator.</p>
+      ) : method === 'OCR' && !suggestions ? (
+        <form onSubmit={extract} className="card p-4 sm:p-6 space-y-4">
+          <label className="label-text">Certificate image
+            <input type="file" accept=".jpg,.jpeg,.png" required disabled={busy}
+              onChange={e => { setFile(e.target.files[0]); setError(''); }}
+              className="input-field mt-2 file:mr-3 file:rounded file:border-0 file:bg-brand-600 file:p-2 file:text-white" />
+          </label>
+          <p className="text-sm text-slate-400">JPG, JPEG or PNG up to 10 MB and 20 megapixels. PDFs are unsupported. You can review and correct the extracted text before verification.</p>
+          <button className="btn-primary" disabled={busy || !file}>{busy ? 'Reading image…' : 'Extract Details'}</button>
+          {error && <button className="btn-ghost" type="button" onClick={() => reset('MANUAL')}>Enter manually</button>}
+        </form>
+      ) : (
+        <form onSubmit={verify} className="card p-4 sm:p-6 space-y-5">
+          {suggestions && (
+            <div className="text-sm text-brand-300">
+              <h2 className="font-semibold text-white text-lg mb-1">Review extracted details</h2>
+              Check all three fields and correct any mistakes. Nothing has been verified yet.
+              {suggestions.institution_name && !suggestions.institution_id && (
+                <p className="mt-2 break-words">OCR read “{suggestions.institution_name}”. Select the correct institution below.</p>
+              )}
+            </div>
+          )}
+          <fieldset className="space-y-5" disabled={busy}>
+            <label className="block label-text">Certificate number
+              <input className="input-field mt-1" name="certificate_number" value={form.certificate_number} onChange={update} maxLength={100} required />
+            </label>
+            <label className="block label-text">Student full name
+              <input className="input-field mt-1" name="student_name" value={form.student_name} onChange={update} maxLength={255} required />
+            </label>
+            <div>
+              <label className="block label-text" htmlFor="institution">Institution</label>
+              <select id="institution" className="input-field mt-1" name="institution_id" value={form.institution_id} onChange={update} required>
+                <option value="">Select an institution</option>
+                {institutions.map(i => <option key={i.id} value={i.id}>{i.name} ({i.code})</option>)}
+              </select>
+              {selected && <p className="mt-2 text-sm text-slate-400">{selected.name} ({selected.code})</p>}
+            </div>
+            <button className="btn-primary" disabled={busy}>{busy ? 'Verifying…' : 'Verify Certificate'}</button>
+          </fieldset>
+        </form>
       )}
-    </div>
+    </section>
   );
 }

@@ -1,17 +1,20 @@
+"""Define the database models and manage request-scoped sessions."""
+
 import os
 from datetime import datetime
 from sqlalchemy import (
     create_engine, Column, String, Integer, Float, Boolean, Text,
-    DateTime, ForeignKey, Index, Enum as SAEnum
+    DateTime, ForeignKey, Index
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
-from app.config import settings
+from app.config import BACKEND_DIR, settings
 
-# Ensure data directory exists for SQLite
+# FastAPI can use multiple threads during one SQLite request.
 if settings.DATABASE_URL.startswith("sqlite"):
-    os.makedirs("data", exist_ok=True)
+    os.makedirs(BACKEND_DIR / "data", exist_ok=True)
     engine = create_engine(settings.DATABASE_URL, connect_args={"check_same_thread": False})
 else:
+    # Check pooled connections before reuse after an idle period.
     engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True, pool_size=10)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -19,6 +22,7 @@ Base = declarative_base()
 
 
 def get_db():
+    """Yield one session per request and close it even on failure."""
     db = SessionLocal()
     try:
         yield db
@@ -26,16 +30,16 @@ def get_db():
         db.close()
 
 
-# ─── MODELS ────────────────────────────────────────────────────────────────────
-
 class User(Base):
+    """Store credentials, current role and any legacy issuer link."""
+
     __tablename__ = "users"
 
     id = Column(String(36), primary_key=True)
     email = Column(String(255), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     full_name = Column(String(255), nullable=False)
-    role = Column(String(20), nullable=False, default="verifier")  # admin, verifier, institution
+    role = Column(String(20), nullable=False, default="USER")
     institution_id = Column(String(36), ForeignKey("institutions.id"), nullable=True)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -45,6 +49,8 @@ class User(Base):
 
 
 class Institution(Base):
+    """Represent an issuer whose code is unique even if its name is shared."""
+
     __tablename__ = "institutions"
 
     id = Column(String(36), primary_key=True)
@@ -70,6 +76,8 @@ class Institution(Base):
 
 
 class Certificate(Base):
+    """Keep the current registry record, including its revocation status."""
+
     __tablename__ = "certificates"
 
     id = Column(String(36), primary_key=True)
@@ -98,29 +106,35 @@ class Certificate(Base):
 
     institution = relationship("Institution", back_populates="certificates")
 
+    # Enforce uniqueness per issuer so different issuers can reuse numbers.
     __table_args__ = (
         Index("idx_cert_inst_number", "institution_id", "certificate_number", unique=True),
     )
 
 
 class VerificationRequest(Base):
+    """Preserve submitted details and the outcome at the time of the check."""
+
     __tablename__ = "verification_requests"
 
     id = Column(String(36), primary_key=True)
+    # Older requests may have no owner. Only administrators can see those rows.
     requester_id = Column(String(36), ForeignKey("users.id"), nullable=True)
     requester_name = Column(String(255), nullable=False)
     requester_email = Column(String(255), nullable=False)
     requester_organization = Column(String(255), nullable=True)
-    purpose = Column(String(30), nullable=False)  # employment, admission, scholarship, government, other
+    # Required legacy column. New rows use MANUAL or OCR. Old purpose values stay intact.
+    purpose = Column(String(30), nullable=False)
     certificate_number = Column(String(100), nullable=True)
     student_name = Column(String(255), nullable=True)
     institution_name = Column(String(500), nullable=True)
     uploaded_file_path = Column(String(500), nullable=True)
     uploaded_file_hash = Column(String(64), nullable=True)
     ocr_extracted_data = Column(Text, nullable=True)
-    verification_status = Column(String(20), default="pending", index=True)  # pending, processing, verified, suspicious, forged, inconclusive
-    confidence_score = Column(Float, default=0.0)
+    verification_status = Column(String(20), index=True)
+    confidence_score = Column(Float, nullable=True)  # Historical scores only.
     anomalies_detected = Column(Text, nullable=True)  # JSON array
+    # A lookup that finds no record still has a history entry.
     matched_certificate_id = Column(String(36), ForeignKey("certificates.id"), nullable=True)
     reviewer_id = Column(String(36), ForeignKey("users.id"), nullable=True)
     reviewer_notes = Column(Text, nullable=True)
@@ -129,38 +143,10 @@ class VerificationRequest(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
-class Alert(Base):
-    __tablename__ = "alerts"
-
-    id = Column(String(36), primary_key=True)
-    type = Column(String(30), nullable=False)  # forgery_detected, bulk_anomaly, blacklist_match, suspicious_pattern, system
-    severity = Column(String(10), nullable=False)  # low, medium, high, critical
-    title = Column(String(500), nullable=False)
-    description = Column(Text, nullable=True)
-    related_entity_type = Column(String(30), nullable=True)
-    related_entity_id = Column(String(36), nullable=True)
-    is_read = Column(Boolean, default=False)
-    is_resolved = Column(Boolean, default=False)
-    resolved_by = Column(String(36), nullable=True)
-    resolved_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-
-class Blacklist(Base):
-    __tablename__ = "blacklist"
-
-    id = Column(String(36), primary_key=True)
-    entity_type = Column(String(20), nullable=False)  # individual, institution, certificate
-    entity_name = Column(String(255), nullable=False)
-    entity_identifier = Column(String(255), nullable=True)
-    reason = Column(Text, nullable=False)
-    reported_by = Column(String(36), ForeignKey("users.id"), nullable=True)
-    evidence = Column(Text, nullable=True)
-    status = Column(String(20), default="active")  # active, resolved, under_review
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-
+# Existing alerts and blacklist tables remain outside the ORM mappings.
 class AuditLog(Base):
+    """Record successful logins and institution creation for auditing."""
+
     __tablename__ = "audit_log"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -174,5 +160,5 @@ class AuditLog(Base):
 
 
 def init_db():
+    """Create missing tables and leave existing schemas intact."""
     Base.metadata.create_all(bind=engine)
-    print("[OK] Database tables created")
